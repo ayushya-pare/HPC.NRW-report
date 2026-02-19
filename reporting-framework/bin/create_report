@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+import argparse
+import datetime as dt
+from dateutil.relativedelta import relativedelta
+import json
+import os
+import pandas as pd
+import sys
+
+#importing custom commands
+sys.path.append("{}/../lib".format(os.path.dirname(os.path.realpath(__file__))))
+import gen_tex as tex
+import create_plot as plot
+
+def create_config(sitename, year="last") -> dict:
+  """Create a json configuration file for report generation.
+  
+  For normal operation, this will create a combined configuration from all setting files of the form ../settings/*.cfg.
+  Will ignore files that begin with an underscore ('_') unless specifically requested in the sitename parameter.
+  It will also adjust placeholder dates, generating a report for the last year.
+
+  sitename -- The site to consider. If set to "all", all sites will be parsed. Must correspond to a ../settings/SITENAME.cfg file.
+  year -- If set to a numeric year, generate the configuration for that year instead of the last one (default: "last")
+  """
+
+  #get the report start and end dates
+  #- either the previous year as when this report is being created
+  #- or the provided year
+  today = dt.date.today()
+  if year.isnumeric():
+    today = today.replace(year=int(year))
+  else:
+    today = today + relativedelta(years=-1)
+
+  last_year_january = today.replace(day=1,month=1)
+  last_year_december = today.replace(day=31,month=12)
+
+  sites = []
+  #take into account all *.cfg files in ../settings
+  #except Example.cfg, StandardReport.cfg and files beginning with a "_"
+  settings_dir = "{}/../settings".format(os.path.dirname(os.path.realpath(__file__)))
+  for file in sorted([f for f in os.listdir(settings_dir) if os.path.isfile(os.path.join(settings_dir, f)) and os.path.splitext(f)[1] == ".cfg"]):
+    if (sitename != "all" and file != "{}.cfg".format(sitename)) or file == "Example.cfg" or file == "StandardReport.cfg" or (file[0] == "_" and sitename == "all"):
+      continue
+
+    with open(os.path.join(settings_dir,file)) as json_file:
+      setting = json.load(json_file)
+
+      site = {}
+      site['shortname'] = setting['general']['shortname']
+      site['fullname'] = setting['general']['fullname']
+      site['clusters'] = setting['general']['clusters']
+      site['sitename'] = os.path.splitext(file)[0]
+      site['year'] = today.year-1
+
+      for generation_setting in ['theses']:
+        if generation_setting in setting['report_generation']:
+          site[generation_setting] = setting['report_generation'][generation_setting]
+
+      for cluster in site['clusters']:
+        shortname = cluster['shortname']
+        found = False
+        for cl in setting['report_generation']['clusters']:
+          if cl['shortname'] == shortname:
+            cluster['sections'] = cl['sections']
+            for generation_setting in ['tier','operation', 'corehours']:
+              if generation_setting in cl:
+                cluster[generation_setting] = cl[generation_setting]
+            found = True
+            break
+
+        if not found:
+          continue
+        
+        cluster['data'] = "./data/{}/{}/".format(site['shortname'],shortname)
+
+        #import settings for the standard report
+        standard_settings = {}
+        with open(os.path.join(settings_dir,"StandardReport.cfg")) as standard_json:
+          standard_settings = json.load(standard_json)
+
+        #first pass over all sections to insert the standard sections if needed
+        parsed_sections = []
+        for section in cluster['sections']:
+          if section['title'][0] == "_":
+            for standard_section in standard_settings[section['title']]['sections']:
+              parsed_sections.append(standard_section)
+          else:
+            parsed_sections.append(section)
+
+        cluster['sections'] = parsed_sections
+
+        #second pass to adjust the dates correctly
+        for section in cluster['sections']:
+          for plot in section['plots']:
+            if plot['start'] == "_LastYearJanuary":
+              plot['start'] = last_year_january.strftime("%Y-%m-%d")
+            if plot['end'] == "_LastYearDecember":
+              plot['end'] = last_year_december.strftime("%Y-%m-%d")
+      sites.append(site)
+  return sites
+
+def print_progress(current: int, maximum: int, site: str, cluster: str, section: str) -> None:
+    hashcount = int((current-1)*30/maximum)
+    msg = "\rProcessing\t{}/{}\t{:>20}\t{:>3}/{}\t[{}{}]".format(
+            site,
+            cluster,
+            section,
+            current,
+            maximum,
+            '#'*hashcount,
+            ' '*(30-hashcount)
+            )
+    clear = "\r{}".format(' '*len(msg))
+    print(clear,end='')
+    print(msg,end='')
+
+def create_report(config: list, output: str, draft=False, year="last") -> None:
+  """
+  """
+  doc = tex.base_doc("Yearly HPC.NRW Report", year if year.isnumeric() else (dt.date.today() + relativedelta(years=-1)).strftime("%Y"), 'english', "./tmpdir", draft)
+
+  #figure out total number of sections
+  section_number = 0
+  for site in config:
+    for cluster in site['clusters']:
+      if 'sections' in cluster:
+        section_number += len(cluster['sections'])
+
+  print(" -*- Creating report with a total of {} sections across {} sites".format(section_number, len(config)))
+
+  section_count = 1
+  for site in config:
+    if len(site['clusters']) > 1:
+      doc.add_site(site)
+    for cluster in site['clusters']:
+      if len(site['clusters']) > 1:
+        doc.add_cluster(cluster, site['year'])
+        combined = False
+      else:
+        doc.add_site_cluster(site,cluster)
+        combined = True
+
+      #read in the relevant data files
+      def read_and_concat(type: str) -> pd.DataFrame:
+        df = pd.DataFrame()
+        for file in [f for f in os.listdir(cluster['data']) if os.path.isfile(os.path.join(cluster['data'], f)) and type in f and site['shortname'] in f and cluster['shortname'] in f]:
+          df = pd.concat([df, pd.read_feather(os.path.join(cluster['data'],file))])
+        return df
+      
+      jobs = read_and_concat('job')
+      jobs['SizeClass'] = jobs['SizeClass'].astype(int)
+
+      events = read_and_concat('event')
+      projects = read_and_concat('project')
+
+      #backwards compatibility for event data without CPU/GPU split
+      if not 'CPUCoreHours' in events:
+          events.rename(columns={'CoreHours':'CPUCoreHours'}, inplace=True)
+      if not 'GPUCoreHours' in events:
+          events['GPUCoreHours'] = events['CPUCoreHours']
+
+      if not 'sections' in cluster:
+        continue
+
+      if not os.path.exists('./plots'):
+        os.makedirs('./plots')
+
+      for section in cluster['sections']:
+        print_progress(section_count,section_number,site['shortname'],cluster['shortname'],"{}/{}".format(section['metric'],section['groupby']))
+        doc.add_plot_type(combined, section, site['sitename']) 
+        if section['groupby'] == "Availability" and 'corehours' in cluster:
+          plotlist = plot.create_plot(jobs, section, site = site['shortname'], cluster = cluster['shortname'], format = 'pgf', event_data = events, corehours = cluster['corehours'])
+        elif section['groupby'] == "Class" or section['metric'] == "Approved":
+          plotlist = plot.create_plot(jobs, section, site = site['shortname'], cluster = cluster['shortname'], format = 'pgf', project_data = projects)
+        else:
+          plotlist = plot.create_plot(jobs, section, site = site['shortname'], cluster = cluster['shortname'], format = 'pgf')
+
+        section_count += 1
+
+        for subplot in plotlist:
+          doc.add_plot(subplot)
+        
+        doc.add_clearpage()
+
+  #publications
+  doc.add_publication_chapter()
+  for site in config:
+    doc.add_publications(site)
+  
+  print("\r{}\rGenerating PDF ...".format(' '*100))
+  doc.generate_pdf(os.path.splitext(output)[0])
+        
+if __name__ == '__main__':
+  parser = argparse.ArgumentParser(description='Create a HPC.NRW Report.\nIf no arguments are provided, the default report will be generated.')
+  parser.add_argument('--output', dest='output', metavar="PATH", required=False, default='./report.pdf', help='Path to desired output report file')
+  parser.add_argument('--site', dest='site', metavar="SITENAME", required=False, default='all', help='Name of the site for which to generate the report. If not provided, or set to all, the full report will be generated. Must correspond to a SITENAME.cfg file in the settings folder.')
+  parser.add_argument('--preliminary', dest='preliminary', required=False, action="store_true", help='Create a preliminary (watermarked) report.')
+  parser.add_argument('--year', dest='year', metavar="20XX", required=False, default='last', help='Year of the report. If not provided, will automatically choose the last year.')
+  conf_group = parser.add_mutually_exclusive_group()
+  conf_group.add_argument('--config', dest='config', metavar="PATH", required=False, help='Path to a json report configuration file. If not provided, a default configuration will be used.')
+  conf_group.add_argument('--keep-config', dest='keep_config', required=False, action="store_true", help='Keep the configuration file if it is automatically generated')
+  args = parser.parse_args()
+
+if args.config:
+  with open(args.config) as configfile:
+    config = json.load(configfile)
+else:
+  config = create_config(args.site, args.year)
+  if args.keep_config:
+    with open("./auto.cfg", 'w') as dumpfile:
+      json.dump(config,dumpfile,indent=2)
+
+output_file = args.output
+
+if args.site != "all" and args.output == "./report.pdf":
+  output_file = "./report_"+args.site + ".pdf"
+
+create_report(config,output_file, args.preliminary, args.year)

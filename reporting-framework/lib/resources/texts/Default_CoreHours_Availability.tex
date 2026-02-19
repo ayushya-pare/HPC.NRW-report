@@ -1,0 +1,16 @@
+This metric shows the cluster usage and availability in core hour equivalents.
+This is calculated by measuring all trackable resources (e.g. cores, GPUs, memory) used by a job and converting these into their equivalent core counts.
+The maximum of these numbers is taken.
+For example, if a user uses 12 cores but half of the available memory on a 48-core node, they will be billed 24 cores for the time of the job.
+
+For GPU queue graphics, the same calculations are performed but with respect to the number of GPUs rather than CPU cores.
+
+The \colorbox{hpccapacity}{\rule{0pt}{4pt}\rule{4pt}{0pt}}~\emph{Theoretical Capacity} values show how much hardware is physically available and therefore how many core hours could be provided if all nodes were powered on and operated 24/7.
+
+The \colorbox{hpcavailability}{\rule{0pt}{4pt}\rule{4pt}{0pt}}~\emph{System Availability} values denote how many resources are available to users. 
+The basis for these values is the event database of the workload manager, which logs when any nodes become unavailable.
+The displayed percentage refers to the theoretical capacity.
+
+The \colorbox{hpcusage}{\rule{0pt}{4pt}\rule{4pt}{0pt}}~\emph{Used Capacity} values stem from the cluster usage as reported by the workload manager and are the same as depicted in the other graphs.
+The displayed percentage refers to the System Availability.
+

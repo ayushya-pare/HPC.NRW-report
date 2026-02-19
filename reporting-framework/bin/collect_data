@@ -1,0 +1,197 @@
+#!/bin/bash
+set -e
+
+print_help () {
+  echo "Usage: ${0} [OPTION]..."
+  echo "Extract raw data from system monitoring, fit to be processed further into HPC.NRW reports.\n"
+
+  echo -e "\t-s <FILE>\tSettings file to use. Defaults to ./reporting.cfg"
+  echo -e "\t-b <BEGIN>\tSets the start date from which to collect data. Defaults to first day of last month."
+  echo -e "\t-e <END>\tSets the end date until which to collect data. Defaults to last day of last month."
+  echo -e "\t-c <END>\tSets the cluster name. Only used if multiple clusters are defined in the settings file."
+}
+
+#function to read the settings file with jq.
+handle_settings () {
+  file=$1
+  if [[ ! -f ${file} ]]; then
+    echo "Error: Setting file ${file} does not exist!" >&2
+    print_help
+    exit 1
+  fi
+
+  #determine the cluster
+  #this is either the only provided cluster or read from the command line
+  clustercount=`jq -r '.general.clusters | length' ${file}`
+  if (( $clustercount <= 1 )); then
+    CLUSTER=`jq -r '.general.clusters[0].shortname' ${file}`
+  elif [[ -z ${CLUSTER} ]]; then
+    echo "Error: Cluster not set but multiple clusters defined in settings file." >&2
+    print_help
+    exit 1
+  fi
+
+  #read general settings
+  DIR=`jq -r ".data_collection.directory" ${file}`
+  if [[ "${DIR}" == "null" ]]; then
+    echo "Error: Directory not configured in setting file!" >&2
+    exit 1
+  fi
+
+  #read cluster specific settings for the current cluster
+  for ((i=0; i < $clustercount; i++)); do
+    curname=`jq -r ".data_collection.cluster_specific[${i}].shortname" ${file}`
+    if [[ "${curname}" != "${CLUSTER}" ]]; then
+      continue
+    fi
+
+    WLM_NODE=`jq -r ".data_collection.cluster_specific[$i].wlm_node" ${file}`
+    SSH_OPTIONS=`jq -r ".data_collection.cluster_specific[$i].ssh_options" ${file}`
+    SSH_USER=`jq -r ".data_collection.cluster_specific[$i].ssh_user" ${file}`
+    SACCT_EXECUTABLE=`jq -r ".data_collection.cluster_specific[$i].sacct_executable" ${file}`
+    SACCTMGR_EXECUTABLE=`jq -r ".data_collection.cluster_specific[$i].sacctmgr_executable" ${file}`
+    NODELIST=`jq -r ".data_collection.cluster_specific[$i].event_nodelist" ${file}`
+
+    #set default options
+    if [[ "${WLM_NODE}" == "null" ]]; then
+      unset WLM_NODE
+    fi
+
+    if [[ "${SSH_OPTIONS}" == "null" ]]; then
+      unset SSH_OPTIONS
+    fi
+
+    if [[ "${SSH_USER}" == "null" ]]; then
+      unset SSH_USER
+    fi
+
+    if [[ "${SACCT_EXECUTABLE}" == "null" ]]; then
+      SACCT_EXECUTABLE='sacct'
+    fi
+
+    if [[ "${SACCTMGR_EXECUTABLE}" == "null" ]]; then
+      SACCTMGR_EXECUTABLE='sacctmgr'
+    fi
+
+    if [[ "${NODELIST}" == "null" ]]; then
+      unset NODELIST
+    fi
+
+    break
+  done
+}
+
+#function that checks if the prerequisites are met
+check_prerequisites () {
+  if ! [ -x "$(command -v jq)" ]; then
+    echo 'Error: jq is not installed.' >&2
+    exit 1
+  fi
+}
+
+#function to nicely print the progress
+print_progress () {
+  currentcount=$(( ($(date --date="${currentday}" +%s) - $(date --date="${begin}" +%s))/(60*60*24) +1))
+  maxcount=$(( ($(date --date="${end}" +%s) - $(date --date="${begin}" +%s))/(60*60*24) +1))
+  relative=$(( ($currentcount*30) / $maxcount ))
+
+  #clear line
+  echo -ne "\r"
+  for ((i=0; i<80; i++)); do
+    echo -n " "
+  done
+
+  #print progress bar
+  echo -ne "\rCollecting ${1} from ${currentday}\t (${currentcount}/${maxcount})\t ["
+  for ((i=0; i < $relative; i++)); do
+    echo -n "#"
+  done
+  for ((i=$relative; i < 30; i++)); do
+    echo -n " "
+  done
+  echo -ne "] "
+}
+
+query_sacct () {
+  fields="JobID,Account,AllocCPUS,AllocTRES,ElapsedRAW,Partition,NodeList,Eligible,Start,User"
+
+  if [ -z "${WLM_NODE}" ]; then 
+    ${SACCT_EXECUTABLE} -X -a -D -S $currentday -E $nextday -o "$fields" -P --units=K > "${filename_sacct}"
+  else
+    HOST_SSH_CMD="${SSH_OPTIONS} ${SSH_USER}@${WLM_NODE}"
+    echo "$(ssh ${HOST_SSH_CMD} ${SACCT_EXECUTABLE} -X -a -D -S $currentday -E $nextday -o "$fields" -P --units=K)" > "${filename_sacct}"
+  fi
+}
+
+query_sacctmgr () {
+  fields="NodeName,State,Start,End,TRES"
+  #Escaping the nodestring is necessary for use with ssh
+  if [[ ! -z ${NODELIST} ]]; then
+    if [ -z "${WLM_NODE}" ]; then
+      nodestring="Nodes=${NODELIST}"
+    else
+      nodestring=$(echo "Nodes=${NODELIST}" | sed -e 's/\[/\\\[/g' -e 's/\]/\\\]/g')
+    fi
+  fi
+
+  if [ -z "${WLM_NODE}" ]; then 
+    ${SACCTMGR_EXECUTABLE} --parsable2 show events Event=Node Start=$currentday End=$nextday ${nodestring} format=${fields} > "${filename_mgr}"
+  else
+    HOST_SSH_CMD="${SSH_OPTIONS} ${SSH_USER}@${WLM_NODE}"
+    echo "$(ssh ${HOST_SSH_CMD} ${SACCTMGR_EXECUTABLE} --parsable2 show events Event=Node Start=$currentday End=$nextday ${nodestring} format=${fields})" > "${filename_mgr}"
+  fi
+}
+
+#############################
+### main part begins here ###
+#############################
+check_prerequisites
+
+# set default arguments 
+settingfile="./reporting.cfg"
+begin=$(date --date="$(date +%Y-%m-01) - 1 month" +%Y-%m-%d)
+end=`date --date "${begin} +1 month -1 day" +%Y-%m-%d`
+CLUSTER=""
+DIR="."
+
+# handle command line arguments
+while getopts s:b:e:c:v flag
+do
+  case "${flag}" in
+    s) settingfile=${OPTARG};;
+    b) begin=${OPTARG};;
+    e) end=${OPTARG};;
+    c) CLUSTER=${OPTARG};;
+  esac
+done
+
+handle_settings $settingfile
+
+# create the working directory if it doesn't exist
+mkdir -p "$DIR/$CLUSTER"
+
+# get slurm sacct and sacctmgr data for every relevant day
+currentday=$begin
+while true; do
+  nextday=$(date -I -d "$currentday + 1 day")
+  filename_sacct="${DIR}/${CLUSTER}/jobs_${currentday}.raw"
+  filename_mgr="${DIR}/${CLUSTER}/events_${currentday}.raw"
+
+  print_progress "  jobs"
+  #don't regenerate already existing data
+  if [ ! -f "${filename_sacct}" ]; then
+    query_sacct
+  fi
+
+  print_progress "events"
+  if [ ! -f "${filename_mgr}" ]; then
+    query_sacctmgr
+  fi
+
+  if [[ $currentday == $end ]]; then
+    break
+  fi
+
+  currentday=$nextday
+done
+echo ""

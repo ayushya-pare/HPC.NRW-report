@@ -1,0 +1,756 @@
+#!/usr/bin/env python3
+"""Script to process job & event data.
+
+This is designed to be run after the `collect_data` and before the `create_report` script.
+"""
+
+import argparse
+import datetime as dt
+import json
+import numpy as np
+import os
+import pandas as pd
+import re
+import sys
+import time
+
+VERBOSE=False
+
+def format_dfg(dfg):
+        dfg = dfg.split(sep=',')[0]
+        if ':' not in dfg:
+            dfg = settings['cluster']['dfg_version']+':'+dfg
+        return dfg
+
+###############################
+## Data Processing Functions ##
+###############################
+def process_jobs(filename: str, settings: dict, projectdb: dict = None) -> pd.DataFrame:
+    if settings['cluster']['wlm'] == 'slurm':
+        data = pd.read_csv(filename,sep='|', dtype = {'JobID': str, 'Account': str, 'AllocCPUS': int, 'AllocTRES': str, 'ElapsedRaw': int, 'Partition': str, 'Eligible': str, 'Start': str})
+    else: #pbs
+        data = pd.read_csv(filename,sep='\t')
+        #adjust naming scheme to reflect SLURM names
+        data.rename(
+            columns={
+                "id": "JobID",
+                "organisationsName": "Account",
+                "queuedTimestamp": "Eligible",
+                "startedTimestamp": "Start",
+                "usedWalltime": "ElapsedRaw",
+                "ResName": "Partition"
+            }, 
+            inplace=True
+        )
+
+        #adjust gpu hours to cpu hour equivalents
+        if "gpu_factor" in settings['cluster']:
+                data['AllocCPUS'] = data.apply(lambda x: int(x.Value) if x.Partition == 'req.ncpus' else int(settings['cluster']['gpu_factor'])*int(x.Value), axis=1)
+
+
+        data = data[['JobID', 'Account', 'AllocCPUS', 'ElapsedRaw', 'Partition', 'Eligible', 'Start']]
+
+    if data.empty:
+        return pd.DataFrame()
+
+    #Convert the WLM date strings to Python datetimes
+    if settings['cluster']['wlm'] == 'slurm':
+        data['Eligible'] = pd.to_datetime(data['Eligible'],format="%Y-%m-%dT%H:%M:%S",errors='coerce')
+        data['Start'] = pd.to_datetime(data['Start'],format="%Y-%m-%dT%H:%M:%S",errors='coerce')
+    else: #pbs
+        data['Eligible'] = pd.to_datetime(data['Eligible'],format="%Y-%m-%d %H:%M:%S",errors='coerce')
+        data['Start'] = pd.to_datetime(data['Start'],format="%Y-%m-%d %H:%M:%S",errors='coerce')
+
+    #Determine some helpful times depending on the filename
+    if settings['cluster']['wlm'] == "slurm":
+        filedate = dt.datetime.strptime(os.path.basename(filename),"jobs_%Y-%m-%d.raw")
+        startoffile = filedate.replace(hour=0,minute=0,second=0)
+        endoffile = filedate.replace(hour=23,minute=59,second=59)
+    else:
+        filedate = dt.datetime.strptime(os.path.basename(filename),"jobs_%Y-%m.raw")
+        startoffile = filedate.replace(day=1, hour=0,minute=0,second=0)
+        nmonth = startoffile.replace(day=28) + dt.timedelta(days=4)
+        endoffile = nmonth - dt.timedelta(days=nmonth.day)
+        endoffile = filedate.replace(hour=23,minute=59,second=59)
+
+    if VERBOSE:
+        logfile = open("jobs_{}.log".format(filedate.strftime('%Y-%m-%d')),'w')
+        print(" Logging to jobs_{}.log".format(filedate.strftime('%Y-%m-%d')))
+
+        print(" File contains {} entries".format(len(data.index)))
+
+        invalid_eligible = data[data['Eligible'].isna()]
+        print(" File contains {} entries with invalid eligible dates".format(len(invalid_eligible.index)))
+        for _,entry in invalid_eligible.iterrows():
+            logfile.write("{}\tInvalid Eligible Date\n".format(entry['JobID']))
+
+        invalid_start = data[data['Start'].isna()]
+        for _,entry in invalid_start.iterrows():
+            logfile.write("{}\tInvalid Start Date\n".format(entry['JobID']))
+        print(" File contains {} entries with invalid start dates".format(len(invalid_start.index)))
+
+    #Filter out jobs with invalid dates
+    data.dropna(axis=0, subset=['Eligible','Start'], inplace=True)
+    if VERBOSE:
+        print( " {} entries left after filtering invalid dates".format(len(data.index)))
+
+    #Filter out jobs with no allocated CPUs
+    if VERBOSE:
+        invalid_cpus = data[data['AllocCPUS'] <= 0]
+        print(" File contains {} entries with no allocated cpus.".format(len(invalid_cpus.index)))
+
+        for _,entry in invalid_cpus.iterrows():
+            logfile.write("{}\tNo Allocated CPUs\n".format(entry['JobID']))
+
+    data = data[data['AllocCPUS'] > 0]
+    if VERBOSE:
+        print( " {} entries left after filtering invalid cpu counts".format(len(data.index)))
+
+    #Add the date as determined by the filename
+    if settings['cluster']['wlm'] == "slurm":
+        data['Date'] = filedate
+    else: #pbs
+        data['Date'] = data['Start']
+
+    #Add provision for optional hyperthreading parameter
+    if 'hyperthreading_factor' in settings['cluster']:
+        hyperthreading_factor = settings['cluster']['hyperthreading_factor']
+    else:
+        hyperthreading_factor = 1
+
+    #Determine the SizeClass
+    #Size classes are powers of 2 and include all core counts from the last class up to the current sizeclass number
+    #For example, the size classes 1, 2, 4, 8 ... include the core counts 1, 2, 3-4, 5-8 ...
+    data['SizeClass'] = (np.power(2,np.ceil(np.log2(data['AllocCPUS'])))/hyperthreading_factor).astype(int)
+
+    #Determine the core hours
+    def calculate_core_seconds(start,elapsed):
+        if start < startoffile:
+            elapsed = elapsed - (startoffile-start).total_seconds()
+            start = startoffile
+
+        end = start + dt.timedelta(seconds=elapsed)
+
+        if end > endoffile:
+            end = endoffile
+
+        if end < start:
+            return 0
+
+        return (end-start).total_seconds()
+    
+    def calculate_cpus(allocated,tres=""):
+        #TODO: Deprecate the use_raw_cpus setting in favour of use_billing_string=cpu
+        if 'use_raw_cpus' in settings['cluster'] and settings['cluster']['use_raw_cpus'] == "yes":
+            return allocated
+        if not isinstance(tres,str):
+            return 0
+
+        if 'use_billing_string' in settings['cluster']:
+            searchstr = settings['cluster']['use_billing_string']
+        else:
+            searchstr = 'billing'
+
+        #parse the AllocTRES billing string
+        res = re.search(searchstr+r'=(\d+)',tres)
+        if res:
+            return int(res.group(1))
+        return 0
+    
+    if settings['cluster']['wlm'] == 'slurm':
+        data['CoreHours'] = data.apply(lambda x: (calculate_core_seconds(x.Start,x.ElapsedRaw) * calculate_cpus(x.AllocCPUS,x.AllocTRES))/(3600*hyperthreading_factor), axis=1).astype(float)
+    else: #pbs
+        data['CoreHours'] = data.apply(lambda x: (calculate_core_seconds(x.Start,x.ElapsedRaw) * calculate_cpus(x.AllocCPUS))/(3600*hyperthreading_factor), axis=1).astype(float)
+
+    if VERBOSE:
+        invalid_ch = data[data['CoreHours'] <= 0]
+        print(" File contains {} entries with invalid core hour numbers".format(len(invalid_ch.index)))
+
+        for _,entry in invalid_ch.iterrows():
+            logfile.write("{}\tInvalid CoreHours\n".format(entry['JobID']))
+
+    #Determine the waiting time
+    def calculate_waiting_time(start,eligible):
+        #only count jobs that started on the current day
+        if start < startoffile or start > endoffile:
+            return -1
+
+        #if the job is somehow listed as eligible after the start, ignore it
+        if eligible <= start:
+            return (start-eligible).total_seconds()
+
+        return -1
+    data['WaitingSeconds'] = data.apply(lambda x: calculate_waiting_time(x.Start,x.Eligible), axis=1).astype(int)
+
+    if VERBOSE:
+        invalid_wait = data[data['WaitingSeconds'] < 0]
+        print(" File contains {} entries with invalid waiting seconds".format(len(invalid_wait.index)))
+
+        for _,entry in invalid_wait.iterrows():
+            logfile.write("{}\tInvalid WaitingSeconds\n".format(entry['JobID']))
+
+    
+    def get_project_values(row):
+        if (projectdb is not None) and (row['Account'] in projectdb):
+            project = projectdb[row['Account']]
+            period = None
+            for p in project:
+                if not 'start' in p or not 'end' in p:
+                    continue
+
+                start = dt.datetime.strptime(p['start'],"%Y-%m-%d")
+                end = dt.datetime.strptime(p['end'],"%Y-%m-%d")
+
+                if filedate >= start and filedate <= end:
+                    period = p
+                    break
+
+            #if no period with a fitting timeframe was found, take the first period if present
+            if period is None and len(project) > 0:
+                period = project[-1]
+
+            if not period is None:
+                return [
+                    period['class'] if period['class'] else '', 
+                    format_dfg(period['dfg']) if period['dfg'] else '',
+                    period['subject'] if period['subject'] else 'other', 
+                    float(period['usergroups']['local']) if period['usergroups'] else np.NaN, 
+                    float(period['usergroups']['nrw']) if period['usergroups'] else np.NaN, 
+                    float(period['usergroups']['state']) if period['usergroups'] else np.NaN, 
+                    float(period['usergroups']['other']) if period['usergroups'] else np.NaN
+                ]
+
+        return ['', '', '', '', '', '', '']
+
+    data[['Class','DFG','Subject','UserGroupLocal','UserGroupNRW','UserGroupState','UserGroupOther']] = pd.DataFrame(data.apply(get_project_values,axis=1).tolist(),index=data.index)
+
+    #Determine the subject category
+    if "account_as_subject" in settings['cluster'] and settings['cluster']['account_as_subject'] == "yes":
+        data['Subject'] = data['Account']
+
+    #Determine the Queue (CPU/GPU)
+    data['Queue'] = "CPU"
+    if "gpu_filter" in settings['cluster']:
+        gpu_filter = np.array([False for _ in data.index])
+        for filter in settings['cluster']['gpu_filter']:
+            gpu_filter = gpu_filter | (data[filter['type']] == filter['name'])
+        data['Queue'] = data['Queue'].mask(gpu_filter, other="GPU")
+    
+    #Adjust CoreHours for GPU queue
+    def gpuhours(row) -> float:
+        if row['Queue'].upper() == "CPU":
+            return row['CoreHours']
+
+        for filter in settings['cluster']['gpu_filter']:
+            if row[filter['type']] == filter['name']:
+                return row['CoreHours'] / filter['corefactor']
+        
+        return row['CoreHours']
+
+    if "gpu_filter" in settings['cluster']:
+        data['CoreHours'] = data.apply(lambda x: gpuhours(x), axis=1)
+    
+    #Apply any filters
+    #This has to be last because it may filter based on previously determined values
+    if 'exclude' in settings['cluster'] or 'include' in settings['cluster']:
+        exclude_filter = np.array([True for _ in data.index])
+        include_filter = np.array([True for _ in data.index])
+        if 'exclude' in settings['cluster']:
+            for exclude in settings['cluster']['exclude']:
+                exclude_filter = exclude_filter & (data[exclude['type']] != exclude['name'])
+        if 'include' in settings['cluster']:
+            include_filter = np.array([False for _ in data.index])
+            for include in settings['cluster']['include']:
+                include_filter = include_filter | (data[include['type']] == include['name'])
+        data = data[exclude_filter & include_filter]
+
+    if VERBOSE:
+        logfile.close()
+
+    return data[['Date','Queue','SizeClass','CoreHours','WaitingSeconds','Partition','Class','DFG','Subject','UserGroupLocal','UserGroupNRW','UserGroupState','UserGroupOther']]
+
+def process_events(filename: str, settings: dict) -> pd.DataFrame:
+    data = pd.read_csv(filename,sep='|', dtype = {'NodeName': str, 'State': str, 'TimeStart': str, 'TimeEnd': str, 'TRES': str})
+
+    if data.empty:
+        return pd.DataFrame()
+
+    #filter out draining events, as these are for nodes that are still in jobs
+    if 'State' in data.columns:
+        data = data[~data.State.str.contains('DRNG')]
+
+    #filter out events from nodes that shouldn't be included
+    if 'event_nodelist' in settings['cluster'] and settings['cluster']['event_nodelist']:
+        data = data[data.NodeName.isin(settings['cluster']['event_nodelist'])]
+
+    if data.empty:
+        return pd.DataFrame()
+
+    #Convert the SLURM date strings to Python datetimes
+    data['TimeStart'] = pd.to_datetime(data['TimeStart'],format="%Y-%m-%dT%H:%M:%S",errors='coerce')
+    data['TimeEnd'] = pd.to_datetime(data['TimeEnd'],format="%Y-%m-%dT%H:%M:%S",errors='coerce')
+
+    #Determine some helpful times depending on the filename
+    date = dt.datetime.strptime(os.path.basename(filename),"events_%Y-%m-%d.raw")
+    startofday = date.replace(hour=0,minute=0,second=0)
+    endofday = date.replace(hour=23,minute=59,second=59)
+
+    #Add the date as determined by the filename
+    data['Date'] = date
+
+    #Add provision for optional hyperthreading parameter
+    if 'hyperthreading_factor' in settings['cluster']:
+        hyperthreading_factor = settings['cluster']['hyperthreading_factor']
+    else:
+        hyperthreading_factor = 1
+
+
+    #Determine the core hours
+    def calculate_core_seconds(start,end,nodename,gpu):
+        if start < startofday:
+            start = startofday
+
+        if end > endofday:
+            end = endofday
+
+        if end < start:
+            return 0
+
+        if not gpu and 'event_nodelist_cpu' in settings['cluster'] and settings['cluster']['event_nodelist_cpu']:
+            return (end-start).total_seconds() if nodename in settings['cluster']['event_nodelist_cpu'] else 0
+
+        if gpu and 'event_nodelist_gpu' in settings['cluster'] and settings['cluster']['event_nodelist_gpu']:
+            return (end-start).total_seconds() if nodename in settings['cluster']['event_nodelist_gpu'] else 0
+
+        return (end-start).total_seconds()
+    
+    def calculate_cpus(tres,gpu):
+        if not isinstance(tres,str):
+            return 0
+
+        #parse the TRES billing string
+        if 'use_billing_string' in settings['cluster']:
+            searchstr = settings['cluster']['use_billing_string']
+        elif 'use_raw_cpus' in settings['cluster'] and settings['cluster']['use_raw_cpus'] == "yes":
+            searchstr='cpu'
+        else:
+            searchstr='billing'
+
+        if gpu:
+            searchstr='gres/gpu'
+
+        res = re.search(searchstr+r'=(\d+)',tres)
+        if res:
+            return int(res.group(1))
+        return 0
+    
+    data['CPUCoreHours'] = data.apply(lambda x: (calculate_core_seconds(x.TimeStart,x.TimeEnd,x.NodeName,False) * calculate_cpus(x.TRES,False))/(3600*hyperthreading_factor), axis=1).astype(float)
+    data['GPUCoreHours'] = data.apply(lambda x: (calculate_core_seconds(x.TimeStart,x.TimeEnd,x.NodeName,True) * calculate_cpus(x.TRES,True))/(3600*hyperthreading_factor), axis=1).astype(float)
+
+    return data[['Date','CPUCoreHours','GPUCoreHours']]
+
+def process_projects(projectdb: dict, settings: dict, start_date: dt.datetime, end_date: dt.datetime) -> pd.DataFrame:
+    data = []
+    for project in projectdb:
+        for period in projectdb[project]:
+            if not "start" in period or not "end" in period:
+                continue
+
+            if not "approved_corehours" in period and not "approved_corehours_cpu" in period and not "approved_corehours_gpu" in period:
+                continue
+
+            #backwards compatibility for pre-split data
+            if "approved_corehours" in period and not "approved_corehours_cpu" in period:
+                period['approved_corehours_cpu'] = period['approved_corehours']
+
+            if not "approved_corehours_gpu" in period:
+                period['approved_corehours_gpu'] = 0
+            
+            if not "approved_corehours_cpu" in period:
+                period['approved_corehours_cpu'] = 0
+
+            if not "approved_gpuhours" in period:
+                period['approved_gpuhours'] = 0
+
+            p_start = dt.datetime.strptime(period['start'],"%Y-%m-%d")
+            p_end = dt.datetime.strptime(period['end'],"%Y-%m-%d")
+
+            if p_start > p_end:
+                continue
+
+            #project out of bounds
+            if p_start > end_date:
+                continue
+            if p_end < start_date:
+                continue
+
+            #add an additional day because projects start at 00:00:00 and end at 23:59:59
+            daily_coreh_cpu = period['approved_corehours_cpu']/((p_end-p_start).days+1)
+            daily_coreh_gpu = period['approved_corehours_gpu']/((p_end-p_start).days+1)
+            daily_gpuh = period['approved_gpuhours']/((p_end-p_start).days+1)
+
+            curday = max(p_start, start_date)
+            while curday <= min(p_end, end_date):
+                data.append({
+                    "Date":curday, 
+                    "Class":period['class'], 
+                    "DFG":format_dfg(period['dfg']), 
+                    "ApprovedCoreHoursCPU": daily_coreh_cpu,
+                    "ApprovedCoreHoursGPU": daily_coreh_gpu,
+                    "ApprovedGPUHours": daily_gpuh
+                    })
+                curday += dt.timedelta(days=1)
+    
+    df = pd.DataFrame(data)
+
+    if 'exclude' in settings['cluster'] or 'include' in settings['cluster']:
+        exclude_filter = np.array([True for _ in df.index])
+        include_filter = np.array([True for _ in df.index])
+        if 'exclude' in settings['cluster']:
+            for exclude in settings['cluster']['exclude']:
+                if exclude['type'] == 'Class':
+                    exclude_filter = exclude_filter & (df[exclude['type']] != exclude['name'])
+        if 'include' in settings['cluster']:
+            include_filter = np.array([False for _ in df.index])
+            for include in settings['cluster']['include']:
+                if include['type'] == 'Class':
+                    include_filter = include_filter | (df[include['type']] == include['name'])
+        df = df[exclude_filter & include_filter]
+
+    df = df.groupby([pd.Grouper(key='Date', freq='1D'), 'Class', 'DFG']).aggregate('sum')
+    df.reset_index(inplace=True)
+
+    return df
+
+###############################
+## File Processing Functions ##
+###############################
+def expand_nodelist(nodelist: str) -> list:
+    final_list = []
+    for subnodes in nodelist.split(','):
+        if not '[' in subnodes:
+            final_list.append(subnodes)
+            continue
+        
+        match = re.search(r"^(.*)\[(.*)-(.*)\]",subnodes)
+        prefix = match.group(1)
+        width = len(match.group(2))
+        first = int(match.group(2))
+        last = int(match.group(3))
+
+        expand = [prefix + str(x).rjust(width,'0') for x in list(range(first,last+1))]
+        final_list.extend(expand)
+
+    return final_list
+
+def parse_settings(filename: str, clustername: str) -> dict:
+    settings = {}
+    with open(filename) as f:
+        dump = json.load(f)
+
+    #check whether both important sections are present
+    for section in ['general', 'data_collection']:
+        if not section in dump:
+            print(" *** Error: Missing {} section in settings file!".format(section), file=sys.stderr)
+            exit(1)
+    
+    #checking the general section
+    settings['general'] = dump['general']
+    for section in ['shortname', 'fullname', 'clusters']:
+        if not section in settings['general']:
+            print(" *** Error: Missing {} section in the general section of the settings file!".format(section), file=sys.stderr)
+            exit(1)
+
+    if len(settings['general']['clusters']) < 1:
+        print(" *** Error: Missing at least one cluster in the general.clusters section of the settings file!", file=sys.stderr)
+    elif len(settings['general']['clusters']) == 1:
+        clustername = settings['general']['clusters'][0]['shortname']
+    elif not clustername:
+        print(" *** Error: No cluster name provided even though multiple are configured in the settings file!", file=sys.stderr)
+        exit(1)
+    else:
+        clustercount = 1
+        for cluster in settings['general']['clusters']:
+            for section in ['shortname', 'fullname']:
+                if not section in cluster:
+                    print(" *** Error: Missing {} section in cluster #{}".format(section, clustercount), file=sys.stderr)
+                    exit(1)
+                clustercount = clustercount+1
+
+    #checking the data_collection section
+    if 'directory' in dump['data_collection']:
+        settings['directory'] = dump['data_collection']['directory']
+    else:
+        print(" *** Error: Missing directory in data_collection section of the settings file!", file=sys.stderr)
+        exit(1)
+
+    #parsing optional data_collection settings
+    for section in ['upload', 'postprocess']:
+        if section in dump['data_collection']:
+            settings[section] = dump['data_collection'][section]
+
+    #parsing cluster specific sections
+    if not 'cluster_specific' in dump['data_collection']:
+        print(" *** Error: Missing cluster_specific section in data_collection section of the settings file!", file=sys.stderr)
+        exit(1)
+
+    found_cluster = False
+    for cl in dump['data_collection']['cluster_specific']:
+        if not 'shortname' in cl:
+            print(" *** Error: Missing shortname in cluster_specific section!", file=sys.stderr)
+        if cl['shortname'] == clustername:
+            settings['cluster'] = cl
+            found_cluster = True
+            break
+    
+    if not found_cluster:
+        print(" *** Error: Could not find cluster {} in the data_collection.cluster_specific options!", file=sys.stderr)
+        exit(1)
+
+    #parsing optional cluster specific settings
+    if not 'dfg_version' in settings['cluster']:
+        settings['cluster']['dfg_version'] = '2016'
+    if not 'use_raw_cpus' in settings['cluster']:
+        settings['cluster']['use_raw_cpus'] = 'no'
+    if not 'account_as_subject' in settings['cluster']:
+        settings['cluster']['account_as_subject'] = 'no'
+    if not 'wlm' in settings['cluster']:
+        settings['cluster']['wlm'] = 'slurm'
+    if not 'hyperthreading_factor' in settings['cluster']:
+        settings['cluster']['hyperthreading_facctor'] = 1
+
+    if 'event_nodelist' in settings['cluster']:
+        settings['cluster']['event_nodelist'] = expand_nodelist(settings['cluster']['event_nodelist'])
+    else:
+        settings['cluster']['event_nodelist'] = []
+
+    if 'event_nodelist_cpu' in settings['cluster']:
+        settings['cluster']['event_nodelist_cpu'] = expand_nodelist(settings['cluster']['event_nodelist_cpu'])
+    else:
+        settings['cluster']['event_nodelist_cpu'] = []
+
+    if 'event_nodelist_gpu' in settings['cluster']:
+        settings['cluster']['event_nodelist_gpu'] = expand_nodelist(settings['cluster']['event_nodelist_gpu'])
+    else:
+        settings['cluster']['event_nodelist_gpu'] = []
+
+    return settings
+
+def get_files(settings: dict) -> tuple[list,list]:
+    directory = os.path.join(settings['directory'],settings['cluster']['shortname'])
+    files = os.listdir(directory)
+
+    job_files = [os.path.join(directory,f) for f in files if os.path.isfile(os.path.join(directory,f)) and f.startswith('jobs')]
+
+    if settings['cluster']['wlm'] == 'slurm':
+        event_files = [os.path.join(directory,f) for f in files if os.path.isfile(os.path.join(directory,f)) and f.startswith('events')]
+    else: #pbs
+        event_files = []
+
+    return sorted(job_files), sorted(event_files)
+
+###############################
+## Result Handling Functions ##
+###############################
+def zip_files(filenames: list, settings: dict, start_date: dt.datetime, end_date: dt.datetime) -> str:
+    output = "{}/{}_{}_{}_{}.tar.gz".format(settings['directory'],settings['general']['shortname'],settings['cluster']['shortname'], start_date.strftime("%Y-%m-%d"), end_date.strftime("%Y-%m-%d"))
+    os.system('tar -C {} -czf {} {}'.format(settings['directory'],output, ' '.join(filenames)))
+
+    return output
+
+def upload_data(filename: str) -> None:
+    #os.system('curl -u "IA4amWkHsWeQnRK:" -T "{}" "https://uni-paderborn.sciebo.de/public.php/webdav/{}"'.format(filename, os.path.basename(filename)))
+    print("WARNING: Upload currently disabled")
+
+def print_progress(current: int, maximum: int, filename: str) -> None:
+    hashcount = int(current*30/maximum)
+    msg = "\rProcessing\t{:>21}\t{:>3}/{}\t[{}{}]".format(
+            os.path.basename(filename),
+            current,
+            maximum,
+            '#'*hashcount,
+            ' '*(30-hashcount)
+            )
+    clear = "\r{}".format(' '*len(msg))
+    print(clear,end='')
+    print(msg,end='')
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Process daily job and event dumps in SLURM\'s output format into a feather file.')
+    conf_group = parser.add_mutually_exclusive_group(required=True)
+    conf_group.add_argument('-s','--settings', metavar='PATH',help='Full path to the setting file.')
+    conf_group.add_argument('--site', metavar='SITENAME',help='Name of the site. Must correspond to SITENAME.cfg in the settings directory.')
+    parser.add_argument('-b','--begin', metavar='YYYY-MM-DD',required=False,help='Start Date')
+    parser.add_argument('-e','--end', metavar='YYYY-MM-DD',required=False,help='End Date')
+    parser.add_argument('-c','--cluster', required=False,help='Cluster short name. Only needed if multiple clusters are defined in the settings file.')
+    parser.add_argument('-v', required=False,action="store_true", help='Enable debug output.')
+    parser.add_argument('--nojobs', required=False,action="store_true", help='Disable job parsing.')
+    parser.add_argument('--noevents', required=False,action="store_true", help='Disable event parsing.')
+    parser.add_argument('--noprojects', required=False,action="store_true", help='Disable project parsing.')
+    args = parser.parse_args()
+
+    if args.v:
+        VERBOSE=True
+
+    if(args.settings):
+        settings = parse_settings(args.settings, args.cluster)
+    else:
+        settings_dir = "{}/../settings".format(os.path.dirname(os.path.realpath(__file__)))
+        settings = parse_settings(os.path.join(settings_dir,args.site+".cfg"), args.cluster)
+
+
+    #find the job and event data dumps in the configured directory
+    job_files, event_files = get_files(settings)
+
+    #determine start and end dates of available files
+    if settings['cluster']['wlm'] == 'slurm':
+        dates = [dt.datetime.strptime(os.path.basename(f),"jobs_%Y-%m-%d.raw") for f in job_files]
+        dates = dates + [dt.datetime.strptime(os.path.basename(f),"events_%Y-%m-%d.raw") for f in event_files]
+    else: #pbs
+        dates = [dt.datetime.strptime(os.path.basename(f),"jobs_%Y-%m.raw") for f in job_files]
+    start_date = min(dates).replace(day=1)
+    end_date = max(dates).replace(day=1)
+    nmonth = end_date.replace(day=28) + dt.timedelta(days=4)
+    end_date = nmonth - dt.timedelta(days=nmonth.day)
+
+    #parse optionally provided date options and truncate file list
+    if args.begin:
+        new_start = dt.datetime.strptime(args.begin,"%Y-%m-%d")
+        if new_start < start_date:
+            print(" *** Warning: Provided start date {} occurs before earliest available file ({})!".format(new_start,start_date))
+        else:
+            start_date = new_start
+    if args.end:
+        new_end = dt.datetime.strptime(args.end,"%Y-%m-%d")
+        if new_end > end_date:
+            print(" *** Warning: Provided end date {} occurs after latest available file ({})!".format(new_end,end_date))
+        else:
+            end_date = new_end
+
+    if settings['cluster']['wlm'] == 'slurm':
+        job_files = [f for f in job_files if dt.datetime.strptime(os.path.basename(f),"jobs_%Y-%m-%d.raw") >= start_date and dt.datetime.strptime(os.path.basename(f),"jobs_%Y-%m-%d.raw") <= end_date]
+        event_files = [f for f in event_files if dt.datetime.strptime(os.path.basename(f),"events_%Y-%m-%d.raw") >= start_date and dt.datetime.strptime(os.path.basename(f),"events_%Y-%m-%d.raw") <= end_date]
+    else: #pbs
+        job_files = [f for f in job_files if dt.datetime.strptime(os.path.basename(f),"jobs_%Y-%m.raw") >= start_date and dt.datetime.strptime(os.path.basename(f),"jobs_%Y-%m.raw") <= end_date]
+        event_files = []
+    
+    print(" -*- Found {} job files and {} event files between {} and {} in {}. ".format(
+        len(job_files),
+        len(event_files),
+        start_date.strftime("%Y-%m-%d"),
+        end_date.strftime("%Y-%m-%d"),
+        os.path.join(settings['directory'],settings['cluster']['shortname'])
+        ))
+
+    #run the optional postprocessing script
+    if 'postprocess' in settings:
+        if not os.path.isfile(settings['postprocess']):
+            print(" *** Error: Requested postprocessing script {} does not exist".format(settings['postprocess']), file=sys.stderr)
+            exit(1)
+        print(" -*- Running {}".format(settings['postprocess']))
+        os.system("{} {} {} {}".format(
+            settings['postprocess'],
+            os.path.join(settings['directory'],settings['cluster']['shortname']),
+            start_date.strftime("%Y-%m-%d"),
+            end_date.strftime("%Y-%m-%d")
+            ))
+
+    #read the optional project database if present
+    projectdb = None
+    pdbfile = os.path.join(settings['directory'],settings['cluster']['shortname'],'projectdb.json')
+    if os.path.isfile(pdbfile):
+        print(" -*- Found project database {}".format(pdbfile))
+        with open(pdbfile) as db:
+            projectdb = json.load(db)
+
+    print("")
+
+    job_process_time = 0
+    event_process_time = 0
+
+    job_start = time.perf_counter_ns()
+
+    #Process the job files and merge into single dataframe
+    job_data = pd.DataFrame()
+    if not args.nojobs:
+        count = 0
+        for file in job_files:
+            #information
+            print_progress(count, len(job_files), file)
+            proc_start = time.perf_counter_ns()
+
+            #processing
+            file_job_data = process_jobs(file,settings,projectdb)
+            job_process_time = job_process_time + (time.perf_counter_ns() - proc_start)
+
+            #merging
+            if not file_job_data.empty:
+                job_data = pd.concat([file_job_data,job_data])
+
+            count = count+1
+        if len(job_files) > 0:
+            print_progress(count, len(job_files), job_files[-1])
+        job_data.reset_index(inplace=True)
+
+    job_end = time.perf_counter_ns()
+    print("")
+
+    #Process the event files and merge into single dataframe
+    event_data = pd.DataFrame()
+    if not args.noevents:
+        count = 0
+        for file in event_files:
+            #information
+            print_progress(count, len(event_files), file)
+            proc_start = time.perf_counter_ns()
+
+            #processing
+            file_data = process_events(file,settings)
+            event_process_time = event_process_time + (time.perf_counter_ns() - proc_start)
+
+            #merging
+            if not file_data.empty:
+                event_data = pd.concat([file_data,event_data])
+
+            count = count+1
+        if len(event_files) > 0:
+            print_progress(count, len(event_files), event_files[-1])
+        event_data.reset_index(inplace=True)
+        print("")
+
+    event_end = time.perf_counter_ns()
+
+    project_data = pd.DataFrame()
+    if projectdb and not args.noprojects:
+        project_data = process_projects(projectdb, settings, start_date, end_date)
+
+    project_end = time.perf_counter_ns()
+
+    print(" >>> Total: {:.2f} s, Jobs: {:.2f} s, Events: {:.2f} s, Projects: {:.2f} s\n".format(
+        (project_end-job_start)/1e9,
+        (job_end-job_start)/1e9,
+        (event_end-job_end)/1e9,
+        (project_end-event_end)/1e9
+    ))
+
+    outputs = []
+    #Save the data
+    for data in [
+        {"data":job_data, "name":"job"},
+        {"data":event_data, "name":"event"},
+        {"data":project_data, "name":"project"}
+    ]:
+        if data['data'].empty:
+            print(" *** Warning: No {} data could be found.".format(data['name']), file=sys.stderr)
+        else:
+            output = "{}_{}_{}_{}_{}.feather".format(settings['general']['shortname'], settings['cluster']['shortname'], data['name'], data['data']['Date'].min().strftime("%Y-%m-%d"), data['data']['Date'].max().strftime("%Y-%m-%d"))
+            outputs.append(output)
+            data['data'].to_feather(os.path.join(settings['directory'],output))
+            print(" -*- Wrote {} data to {}".format(data['name'], os.path.join(settings['directory'],output)))
+    
+    #zip and upload the data
+    zipfile = zip_files(outputs, settings, start_date, end_date)
+    print(" -*- Zipped all collected data in {}".format(zipfile))
+    if 'upload' in settings and settings['upload'] == 'yes':
+        upload_data(zipfile)
+        #print(" -*- Uploaded {} to https://uni-paderborn.sciebo.de/s/IA4amWkHsWeQnRK".format(zipfile))
