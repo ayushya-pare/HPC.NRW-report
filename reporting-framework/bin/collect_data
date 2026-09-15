@@ -3,9 +3,10 @@ set -e
 
 print_help () {
   echo "Usage: ${0} [OPTION]..."
-  echo "Extract raw data from system monitoring, fit to be processed further into HPC.NRW reports.\n"
+  echo "Extract raw data from system monitoring, fit to be processed further into HPC.nrw reports.\n"
 
-  echo -e "\t-s <FILE>\tSettings file to use. Defaults to ./reporting.cfg"
+  echo -e "\t-s <SITE>\tSite to use, as defined by a settings/<SITE>.cfg file. This or -f are required."
+  echo -e "\t-f <FILE>\tSettings file to use. Defaults to ./reporting.cfg. This or -s are required."
   echo -e "\t-b <BEGIN>\tSets the start date from which to collect data. Defaults to first day of last month."
   echo -e "\t-e <END>\tSets the end date until which to collect data. Defaults to last day of last month."
   echo -e "\t-c <END>\tSets the cluster name. Only used if multiple clusters are defined in the settings file."
@@ -115,7 +116,7 @@ print_progress () {
 query_sacct () {
   fields="JobID,Account,AllocCPUS,AllocTRES,ElapsedRAW,Partition,NodeList,Eligible,Start,User"
 
-  if [ -z "${WLM_NODE}" ]; then 
+  if [ -z "${WLM_NODE}" ]; then
     ${SACCT_EXECUTABLE} -X -a -D -S $currentday -E $nextday -o "$fields" -P --units=K > "${filename_sacct}"
   else
     HOST_SSH_CMD="${SSH_OPTIONS} ${SSH_USER}@${WLM_NODE}"
@@ -149,21 +150,28 @@ check_prerequisites
 
 # set default arguments 
 settingfile="./reporting.cfg"
+site=""
 begin=$(date --date="$(date +%Y-%m-01) - 1 month" +%Y-%m-%d)
 end=`date --date "${begin} +1 month -1 day" +%Y-%m-%d`
 CLUSTER=""
 DIR="."
 
 # handle command line arguments
-while getopts s:b:e:c:v flag
+while getopts s:b:e:c:f: flag
 do
   case "${flag}" in
-    s) settingfile=${OPTARG};;
+    s) site=${OPTARG};;
     b) begin=${OPTARG};;
     e) end=${OPTARG};;
     c) CLUSTER=${OPTARG};;
+    f) settingfile=${OPTARG};;
   esac
 done
+
+if [[ "$site" != "" ]]; then
+  path=`dirname "$(realpath $0)"`
+  settingfile="${path}/../settings/${site}.cfg"
+fi
 
 handle_settings $settingfile
 

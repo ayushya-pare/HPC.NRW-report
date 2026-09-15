@@ -54,10 +54,10 @@ def match_dfg_areas(dfg: str) -> dict:
     for area in dfg_areas:
         if major >= area['firstmajor'] and major <= area['lastmajor']:
             return area
-    
+
     return dfg_areas[0]
 
-def make_table(data: pd.DataFrame, metric: str, groupby: str, plot: dict, plotfile: str, event_data: pd.DataFrame = None, project_data: pd.DataFrame = None) -> None:
+def make_table(data: pd.DataFrame, metric: str, groupby: str, plot: dict, plotfile: str, event_data: pd.DataFrame = None, project_data: pd.DataFrame = None) -> bool:
     if 'timestep' in plot and plot['timestep'] == 'daily':
         freq='1D'
     elif 'timestep' in plot and plot['timestep'] == 'quarterly':
@@ -106,6 +106,7 @@ def make_table(data: pd.DataFrame, metric: str, groupby: str, plot: dict, plotfi
 
     def bolden(input):
         return r'\textbf{' + str(input) + r'}'
+
 
     if groupby == 'Availability':
         data = data.groupby(pd.Grouper(key='Date', freq=freq)).aggregate({metric:'sum'})
@@ -177,7 +178,7 @@ def make_table(data: pd.DataFrame, metric: str, groupby: str, plot: dict, plotfi
 
         data.set_index(groupby, inplace=True)
         data.rename(columns={'Type':'~'}, inplace=True)
-    elif plot['rows'] == 'Date':
+    elif 'rows' in plot and plot['rows'] == 'Date':
         if metric == 'Approved':
             if 'queue' in plot and plot['queue'].upper() == 'GPU':
                 data = project_data.groupby([groupby,pd.Grouper(key='Date',freq=freq)])['ApprovedGPUHours'].sum().unstack().fillna(0)
@@ -188,11 +189,38 @@ def make_table(data: pd.DataFrame, metric: str, groupby: str, plot: dict, plotfi
             data = data.groupby([groupby,pd.Grouper(key='Date',freq=freq)])[metric].sum().unstack().fillna(0)
         data.columns = data.columns.map(format_table_date)
         data['Total'] = data.sum(axis=1)
+    elif 'columns' in plot and plot['columns'] == 'percentiles':
+        perc_data = pd.DataFrame()
+        for perc in plot['percentiles']:
+            perc_str = ""
+            if perc == 0:
+                perc_str = "Minimum"
+            elif perc == 50:
+                perc_str = "Median"
+            elif perc == 100:
+                perc_str = "Maximum"
+            else:
+                perc_str = "{}\\textsuperscript{{th}} Percentile".format(perc)
+            perc_data[perc_str] = data.groupby(pd.Grouper(key=groupby,freq=freq))[metric].quantile(q=perc/100)
+
+        #percentiles built over the whole dataset
+        overall = data[metric].quantile(q=[x/100 for x in plot['percentiles']]).to_frame().T
+
+        data = perc_data
+        data.index = data.index.map(format_table_date)
+
+        #add a total row from the whole data
+        overall.columns = data.columns
+        overall.index = [bolden('Total')]
+        data = pd.concat([data,overall])
     else:
         data = data.groupby([groupby,plot['rows']])[metric].sum().unstack().fillna(0)
 
+    if data.empty:
+        return False
+
     #add a total row
-    if project_data is None or metric == 'Approved':
+    if (project_data is None or metric == 'Approved') and (not 'columns' in plot):
         data.loc[bolden('Total'),:] = data.sum(axis=0, numeric_only=True)
 
     def format_corehours(ch: float):
@@ -200,17 +228,17 @@ def make_table(data: pd.DataFrame, metric: str, groupby: str, plot: dict, plotfi
             return ch
         return "{:,}".format(round(ch)).replace(',',r'\,')
 
-    def format_waitingseconds(ws: int):
+    def format_waitingseconds(ws: float):
         if ws < 60:
-            return "{}\\,s".format(ws)
+            return "{:.1f}\\,s".format(ws)
         elif ws < 60*60:
-            return "{:1f}\\,m".format(round(ws/60))
+            return "{:.1f}\\,m".format(ws/60)
         elif ws < 60*60*24:
-            return "{:1f}\\,h".format(round(ws/(60*60)))
+            return "{:.1f}\\,h".format(ws/(60*60))
         elif ws < 60*60*24*7:
-            return "{:1f}\\,d".format(round(ws/(60*60*24)))
+            return "{:.1f}\\,d".format(ws/(60*60*24))
         else:
-            return "{:1f}\\,w".format(round(ws/(60*60*24*7)))
+            return "{:.1f}\\,w".format(ws/(60*60*24*7))
 
     #format the data
     if metric == 'CoreHours' or metric == 'Approved':
@@ -245,7 +273,9 @@ def make_table(data: pd.DataFrame, metric: str, groupby: str, plot: dict, plotfi
     with open(plotfile,'w') as f:
         f.write(tablebuf)
 
-def make_graph(data: pd.DataFrame, metric: str, groupby: str, plot: dict, format: str, plotfile: str, event_data: pd.DataFrame = None, project_data: pd.DataFrame = None) -> None:
+    return True
+
+def make_graph(data: pd.DataFrame, metric: str, groupby: str, plot: dict, format: str, plotfile: str, event_data: pd.DataFrame = None, project_data: pd.DataFrame = None) -> bool:
     """Function to make matplotlib graphs.
 
     """
@@ -293,7 +323,7 @@ def make_graph(data: pd.DataFrame, metric: str, groupby: str, plot: dict, format
     #filter out invalid waiting times if needed
     if metric == 'WaitingSeconds':
         data = data[data['WaitingSeconds'] >= 0]
-   
+
     if 'extras' in plot:
         if 'dfg-major' in plot['extras']:
             data[groupby] = data[groupby].str.slice(start=5,stop=8)
@@ -370,6 +400,9 @@ def make_graph(data: pd.DataFrame, metric: str, groupby: str, plot: dict, format
         else:
             data = data.groupby([pd.Grouper(key=plot['stackgroup'],freq=freq),groupby])[metric].sum().unstack().fillna(0)
 
+        if data.empty:
+            return False
+
         if 'extras' in plot and 'dfg-area' in plot['extras']:
             def get_color(dfg):
                 for area in dfg_areas:
@@ -388,7 +421,7 @@ def make_graph(data: pd.DataFrame, metric: str, groupby: str, plot: dict, format
             ax = data.plot(kind='bar', stacked=True, color=[get_color(x) for x in data.columns.values], figsize=(10,6))
         else:
             ax = data.plot(kind='bar', stacked=True, cmap=plt.cm.tab20c, figsize=(10,6))
-        
+
         #formatting
         if 'timestep' in plot and plot['timestep'] == 'quarterly':
             ax.set_xticklabels(["{}-Q{}".format(idx.strftime('%Y'),idx.quarter) for idx in data.index])
@@ -490,7 +523,7 @@ def make_graph(data: pd.DataFrame, metric: str, groupby: str, plot: dict, format
         if format == 'pgf':
             for line in ax.get_lines():
                 line.set_rasterized(True)
-    
+
     if 'extras' in plot:
         if 'ytimes' in plot['extras']:
             ax.set_yticks([0,2.32,4.91,7.49,9.81,12.4,15.14,17.98,20.98,24.01])
@@ -521,12 +554,12 @@ def make_graph(data: pd.DataFrame, metric: str, groupby: str, plot: dict, format
             ylabel = "User Count"
         else:
             ylabel = metric
-    
+
     if title != None:
         plt.title(title, fontsize='xx-large')
     plt.xlabel(xlabel, fontsize='xx-large')
     plt.ylabel(ylabel, fontsize='xx-large')
-    
+
     #format the ticks
     plt.xticks(rotation=45)
     plt.yticks(fontsize='x-large')
@@ -538,6 +571,8 @@ def make_graph(data: pd.DataFrame, metric: str, groupby: str, plot: dict, format
     #saving the plot to file
     plt.savefig(plotfile,bbox_inches='tight')
     plt.close()
+
+    return True
 
 def filter_dataframe(data: pd.DataFrame, excludes: list = [], includes: list = []) -> pd.DataFrame:
     if len(includes) == 0 and len(excludes) == 0:
@@ -576,7 +611,7 @@ def create_plot(df: pd.DataFrame, metricdata: dict, site: str = '', cluster: str
         df = df[df['Site'].str.fullmatch(metricdata['site'])]
     if 'cluster' in metricdata:
         df = df[df['Cluster'].str.fullmatch(metricdata['cluster'])]
-    
+
     #filter based on include / exclude rules
     df = filter_dataframe(df, metricdata['exclude'] if 'exclude' in metricdata else [], metricdata['include'] if 'include' in metricdata else [])
 
@@ -629,22 +664,24 @@ def create_plot(df: pd.DataFrame, metricdata: dict, site: str = '', cluster: str
         else:
             project_copy = None
 
+        success = True
         if plot['type'] == 'table':
             output_format = 'table'
             plotfile = os.path.join(outdir,site+"_"+cluster+"_"+groupby+"_"+metric+"_"+str(plotcount)+".tex")
 
-            make_table(data, metric, groupby, plot, plotfile, event_copy, project_copy)
+            success = make_table(data, metric, groupby, plot, plotfile, event_copy, project_copy)
         else:
             output_format = format
             plotfile = os.path.join(outdir,site+"_"+cluster+"_"+groupby+"_"+metric+"_"+str(plotcount)+"."+format)
 
-            make_graph(data, metric, groupby, plot, format, plotfile, event_copy, project_copy)
-        
-        plotcount += 1
-        if 'paragraph' in plot:
-            plotlist.append({'format':output_format, 'path':plotfile, 'paragraph':plot['paragraph']})
-        else:
-            plotlist.append({'format':output_format, 'path':plotfile})
+            success = make_graph(data, metric, groupby, plot, format, plotfile, event_copy, project_copy)
+
+        if success:
+            plotcount += 1
+            if 'paragraph' in plot:
+                plotlist.append({'format':output_format, 'path':plotfile, 'paragraph':plot['paragraph']})
+            else:
+                plotlist.append({'format':output_format, 'path':plotfile})
 
     return plotlist
 

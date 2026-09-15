@@ -9,6 +9,7 @@ class base_doc(Document):
   def __init__(self, title, date, lang, outdir, draft=False):
     super().__init__()
     self.documentclass = Command('documentclass', options=['11pt', 'a4paper'], arguments=['article'])
+    #self.documentclass = Command('documentclass', options=['DIV=12'], arguments=[NoEscape(fpath+r'/resources/latex_template/hpcnrwrpt')])
     self.preamble.append(Command('usepackage', 'textgreek'))
     self.preamble.append(Command('usepackage', 'babel', options=['greek',lang]))
     self.preamble.append(Command('usepackage', 'geometry'))
@@ -62,7 +63,7 @@ class base_doc(Document):
     header = PageStyle('header', header_thickness='0.5' )
     with header.create(Head('L')):
       header.append(Command('leftmark'))
-      #header.append(title+' '+ date)
+      header.append(title+' '+ date)
     with header.create(Head('R')):
       header.append(Command(NoEscape(r'includegraphics[height=0.03\textheight]'), lpath))
     with header.create(Foot("C")):
@@ -76,7 +77,7 @@ class base_doc(Document):
     self.add_color('hpcavailability','RGB', '191,191,191')
     self.add_color('hpccapacity','RGB', '89,89,89')
     self.preamble.append(Command('title', NoEscape(title)))
-    self.preamble.append(Command('author', NoEscape(r'HPC.NRW\thanks{Contact: contact-ap4@hpc.nrw}')))
+    self.preamble.append(Command('author', NoEscape(r'HPC.nrw\thanks{Contact: contact-ap4@hpc.nrw}')))
     self.preamble.append(Command('date', NoEscape(date)))
     self.preamble.append(Command('makeatletter'))
     globalcolor_comm = UnsafeCommand('newcommand', r'\globalcolor', options=1, \

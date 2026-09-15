@@ -1,0 +1,53 @@
+========================
+Report creation started
+ -*- Creating report with a total of 6 sections across 1 sites
+
+Reading job files from ./data/bn/marvin/:
+- reading: ./data/bn/marvin/bn_marvin_job_2025-01-01_2025-12-31.feather
+Done reading
+
+Reading event files from ./data/bn/marvin/:
+- reading: ./data/bn/marvin/bn_marvin_event_2025-01-01_2025-12-31.feather
+Done reading
+
+Reading project files from ./data/bn/marvin/:
+Done reading
+                                                                                   Processing	bn/marvin	CoreHours/Availability	  1/6	[                              ]                                                                                 Processing	bn/marvin	 CoreHours/SizeClass	  2/6	[#####                         ]                                                                                 Processing	bn/marvin	 WaitingSeconds/Date	  3/6	[##########                    ]
+Reading job files from ./data/bn/marvinml/:
+- reading: ./data/bn/marvinml/bn_marvinml_job_2025-01-01_2025-12-31.feather
+Done reading
+
+Reading event files from ./data/bn/marvinml/:
+- reading: ./data/bn/marvinml/bn_marvinml_event_2025-01-01_2025-12-31.feather
+Done reading
+
+Reading project files from ./data/bn/marvinml/:
+Done reading
+                                                                                     Processing	bn/marvinml	CoreHours/Availability	  4/6	[###############               ]                                                                                   Processing	bn/marvinml	 CoreHours/SizeClass	  5/6	[####################          ]                                                                                   Processing	bn/marvinml	 WaitingSeconds/Date	  6/6	[#########################     ]                                                                                                    Generating PDF ...
+ -*- Creating report with a total of 6 sections across 1 sites
+
+Reading job files from ./data/bn/marvin/:
+- reading: ./data/bn/marvin/bn_marvin_job_2025-01-01_2025-12-31.feather
+Done reading
+
+Reading event files from ./data/bn/marvin/:
+- reading: ./data/bn/marvin/bn_marvin_event_2025-01-01_2025-12-31.feather
+Done reading
+
+Reading project files from ./data/bn/marvin/:
+Done reading
+                                                                                   Processing	bn/marvin	CoreHours/Availability	  1/6	[                              ]                                                                                 Processing	bn/marvin	 CoreHours/SizeClass	  2/6	[#####                         ]                                                                                 Processing	bn/marvin	 WaitingSeconds/Date	  3/6	[##########                    ]
+Reading job files from ./data/bn/marvinml/:
+- reading: ./data/bn/marvinml/bn_marvinml_job_2025-01-01_2025-12-31.feather
+Done reading
+
+Reading event files from ./data/bn/marvinml/:
+- reading: ./data/bn/marvinml/bn_marvinml_event_2025-01-01_2025-12-31.feather
+Done reading
+
+Reading project files from ./data/bn/marvinml/:
+Done reading
+                                                                                     Processing	bn/marvinml	CoreHours/Availability	  4/6	[###############               ]                                                                                   Processing	bn/marvinml	 CoreHours/SizeClass	  5/6	[####################          ]                                                                                   Processing	bn/marvinml	 WaitingSeconds/Date	  6/6	[#########################     ]                                                                                                    Generating PDF ...
+========================
+script complete
+========================

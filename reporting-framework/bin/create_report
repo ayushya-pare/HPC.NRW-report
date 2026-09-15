@@ -14,7 +14,7 @@ import create_plot as plot
 
 def create_config(sitename, year="last") -> dict:
   """Create a json configuration file for report generation.
-  
+
   For normal operation, this will create a combined configuration from all setting files of the form ../settings/*.cfg.
   Will ignore files that begin with an underscore ('_') unless specifically requested in the sitename parameter.
   It will also adjust placeholder dates, generating a report for the last year.
@@ -44,7 +44,10 @@ def create_config(sitename, year="last") -> dict:
       continue
 
     with open(os.path.join(settings_dir,file)) as json_file:
-      setting = json.load(json_file)
+      try:
+        setting = json.load(json_file)
+      except:
+        sys.exit("Error parsing {}".format(json_file))
 
       site = {}
       site['shortname'] = setting['general']['shortname']
@@ -71,7 +74,7 @@ def create_config(sitename, year="last") -> dict:
 
         if not found:
           continue
-        
+
         cluster['data'] = "./data/{}/{}/".format(site['shortname'],shortname)
 
         #import settings for the standard report
@@ -115,10 +118,10 @@ def print_progress(current: int, maximum: int, site: str, cluster: str, section:
     print(clear,end='')
     print(msg,end='')
 
-def create_report(config: list, output: str, draft=False, year="last") -> None:
+def create_report(config: list, output: str, draft=False, year="last", clean_tex=True) -> None:
   """
   """
-  doc = tex.base_doc("Yearly HPC.NRW Report", year if year.isnumeric() else (dt.date.today() + relativedelta(years=-1)).strftime("%Y"), 'english', "./tmpdir", draft)
+  doc = tex.base_doc("Yearly HPC.nrw Report", year if year.isnumeric() else (dt.date.today() + relativedelta(years=-1)).strftime("%Y"), 'english', "./tmpdir", draft)
 
   #figure out total number of sections
   section_number = 0
@@ -144,20 +147,22 @@ def create_report(config: list, output: str, draft=False, year="last") -> None:
       #read in the relevant data files
       def read_and_concat(type: str) -> pd.DataFrame:
         df = pd.DataFrame()
+        print(f"\nReading {type} files from {cluster['data']}:")
         for file in [f for f in os.listdir(cluster['data']) if os.path.isfile(os.path.join(cluster['data'], f)) and type in f and site['shortname'] in f and cluster['shortname'] in f]:
+          print(f"- reading: {os.path.join(cluster['data'],file)}")
           df = pd.concat([df, pd.read_feather(os.path.join(cluster['data'],file))])
+        print("Done reading")
         return df
-      
+
       jobs = read_and_concat('job')
-      jobs['SizeClass'] = jobs['SizeClass'].astype(int)
 
       events = read_and_concat('event')
       projects = read_and_concat('project')
 
       #backwards compatibility for event data without CPU/GPU split
-      if not 'CPUCoreHours' in events:
+      if not 'CPUCoreHours' in events and 'CoreHours' in events:
           events.rename(columns={'CoreHours':'CPUCoreHours'}, inplace=True)
-      if not 'GPUCoreHours' in events:
+      if not 'GPUCoreHours' in events and 'CPUCoreHours' in events:
           events['GPUCoreHours'] = events['CPUCoreHours']
 
       if not 'sections' in cluster:
@@ -167,32 +172,36 @@ def create_report(config: list, output: str, draft=False, year="last") -> None:
         os.makedirs('./plots')
 
       for section in cluster['sections']:
-        print_progress(section_count,section_number,site['shortname'],cluster['shortname'],"{}/{}".format(section['metric'],section['groupby']))
-        doc.add_plot_type(combined, section, site['sitename']) 
-        if section['groupby'] == "Availability" and 'corehours' in cluster:
-          plotlist = plot.create_plot(jobs, section, site = site['shortname'], cluster = cluster['shortname'], format = 'pgf', event_data = events, corehours = cluster['corehours'])
-        elif section['groupby'] == "Class" or section['metric'] == "Approved":
-          plotlist = plot.create_plot(jobs, section, site = site['shortname'], cluster = cluster['shortname'], format = 'pgf', project_data = projects)
-        else:
-          plotlist = plot.create_plot(jobs, section, site = site['shortname'], cluster = cluster['shortname'], format = 'pgf')
+        try:
+          print_progress(section_count,section_number,site['shortname'],cluster['shortname'],"{}/{}".format(section['metric'],section['groupby']))
+          doc.add_plot_type(combined, section, site['sitename'])
+          if section['groupby'] == "Availability" and 'corehours' in cluster:
+            plotlist = plot.create_plot(jobs, section, site = site['shortname'], cluster = cluster['shortname'], format = 'pgf', event_data = events, corehours = cluster['corehours'])
+          elif section['groupby'] == "Class" or section['metric'] == "Approved":
+            plotlist = plot.create_plot(jobs, section, site = site['shortname'], cluster = cluster['shortname'], format = 'pgf', project_data = projects)
+          else:
+            plotlist = plot.create_plot(jobs, section, site = site['shortname'], cluster = cluster['shortname'], format = 'pgf')
 
-        section_count += 1
+          section_count += 1
 
-        for subplot in plotlist:
-          doc.add_plot(subplot)
-        
-        doc.add_clearpage()
+          for subplot in plotlist:
+            doc.add_plot(subplot)
+
+          doc.add_clearpage()
+        except Exception as err:
+          print("\nError while trying to generate {}/{}".format(section['metric'], section['groupby']))
+          #print(f"Exception {err=}, {type(err)=}")
 
   #publications
   doc.add_publication_chapter()
   for site in config:
     doc.add_publications(site)
-  
+
   print("\r{}\rGenerating PDF ...".format(' '*100))
-  doc.generate_pdf(os.path.splitext(output)[0])
-        
+  doc.generate_pdf(os.path.splitext(output)[0],clean_tex=clean_tex)
+
 if __name__ == '__main__':
-  parser = argparse.ArgumentParser(description='Create a HPC.NRW Report.\nIf no arguments are provided, the default report will be generated.')
+  parser = argparse.ArgumentParser(description='Create a HPC.nrw Report.\nIf no arguments are provided, the default report will be generated.')
   parser.add_argument('--output', dest='output', metavar="PATH", required=False, default='./report.pdf', help='Path to desired output report file')
   parser.add_argument('--site', dest='site', metavar="SITENAME", required=False, default='all', help='Name of the site for which to generate the report. If not provided, or set to all, the full report will be generated. Must correspond to a SITENAME.cfg file in the settings folder.')
   parser.add_argument('--preliminary', dest='preliminary', required=False, action="store_true", help='Create a preliminary (watermarked) report.')
@@ -200,6 +209,7 @@ if __name__ == '__main__':
   conf_group = parser.add_mutually_exclusive_group()
   conf_group.add_argument('--config', dest='config', metavar="PATH", required=False, help='Path to a json report configuration file. If not provided, a default configuration will be used.')
   conf_group.add_argument('--keep-config', dest='keep_config', required=False, action="store_true", help='Keep the configuration file if it is automatically generated')
+  parser.add_argument('--keep-tex', dest='keep_tex', default=False, action="store_true", help='Keep the TeX document')
   args = parser.parse_args()
 
 if args.config:
@@ -212,8 +222,9 @@ else:
       json.dump(config,dumpfile,indent=2)
 
 output_file = args.output
+clean_tex = not args.keep_tex
 
 if args.site != "all" and args.output == "./report.pdf":
   output_file = "./report_"+args.site + ".pdf"
 
-create_report(config,output_file, args.preliminary, args.year)
+create_report(config,output_file, args.preliminary, args.year, clean_tex)

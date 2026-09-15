@@ -39,7 +39,7 @@ def process_jobs(filename: str, settings: dict, projectdb: dict = None) -> pd.Da
                 "startedTimestamp": "Start",
                 "usedWalltime": "ElapsedRaw",
                 "ResName": "Partition"
-            }, 
+            },
             inplace=True
         )
 
@@ -74,19 +74,22 @@ def process_jobs(filename: str, settings: dict, projectdb: dict = None) -> pd.Da
         endoffile = filedate.replace(hour=23,minute=59,second=59)
 
     if VERBOSE:
-        logfile = open("jobs_{}.log".format(filedate.strftime('%Y-%m-%d')),'w')
-        print(" Logging to jobs_{}.log".format(filedate.strftime('%Y-%m-%d')))
+        log_dir = os.path.join(os.getcwd(), 'log_files')
+        os.makedirs(log_dir, exist_ok=True)
+        logfile_path = os.path.join(log_dir, "jobs_{}.log".format(filedate.strftime('%Y-%m-%d')))
+        logfile = open(logfile_path,'w')
+        print(" Logging to {}".format(logfile_path))
 
         print(" File contains {} entries".format(len(data.index)))
 
         invalid_eligible = data[data['Eligible'].isna()]
         print(" File contains {} entries with invalid eligible dates".format(len(invalid_eligible.index)))
         for _,entry in invalid_eligible.iterrows():
-            logfile.write("{}\tInvalid Eligible Date\n".format(entry['JobID']))
+            logfile.write("{}\tNon-Contributing or Invalid Eligible Date\n".format(entry['JobID']))
 
         invalid_start = data[data['Start'].isna()]
         for _,entry in invalid_start.iterrows():
-            logfile.write("{}\tInvalid Start Date\n".format(entry['JobID']))
+            logfile.write("{}\tNon-Contributing or Invalid Start Date\n".format(entry['JobID']))
         print(" File contains {} entries with invalid start dates".format(len(invalid_start.index)))
 
     #Filter out jobs with invalid dates
@@ -106,6 +109,10 @@ def process_jobs(filename: str, settings: dict, projectdb: dict = None) -> pd.Da
     if VERBOSE:
         print( " {} entries left after filtering invalid cpu counts".format(len(data.index)))
 
+    #if there are no valid entries after all of the filtering, return empty dataframe
+    if data.empty:
+        return pd.DataFrame()
+
     #Add the date as determined by the filename
     if settings['cluster']['wlm'] == "slurm":
         data['Date'] = filedate
@@ -123,6 +130,14 @@ def process_jobs(filename: str, settings: dict, projectdb: dict = None) -> pd.Da
     #For example, the size classes 1, 2, 4, 8 ... include the core counts 1, 2, 3-4, 5-8 ...
     data['SizeClass'] = (np.power(2,np.ceil(np.log2(data['AllocCPUS'])))/hyperthreading_factor).astype(int)
 
+    #Determine the Queue (CPU/GPU)
+    data['Queue'] = "CPU"
+    if "gpu_filter" in settings['cluster']:
+        gpu_filter = np.array([False for _ in data.index])
+        for filter in settings['cluster']['gpu_filter']:
+            gpu_filter = gpu_filter | (data[filter['type']] == filter['name'])
+        data['Queue'] = data['Queue'].mask(gpu_filter, other="GPU")
+
     #Determine the core hours
     def calculate_core_seconds(start,elapsed):
         if start < startoffile:
@@ -138,8 +153,24 @@ def process_jobs(filename: str, settings: dict, projectdb: dict = None) -> pd.Da
             return 0
 
         return (end-start).total_seconds()
+
+    def parse_memory(mem):
+        suffix = mem[-1]
+        factor = 1
+        if suffix == 'K':
+            factor = 1024
+        elif suffix == 'M':
+            factor = 1024*1024
+        elif suffix == 'G':
+            factor = 1024*1024*1024
+
+        if factor == 1:
+            return int(mem)
+        else:
+            return int(mem[:-1])*factor
+
     
-    def calculate_cpus(allocated,tres=""):
+    def calculate_cpus(allocated,tres="",partition=""):
         #TODO: Deprecate the use_raw_cpus setting in favour of use_billing_string=cpu
         if 'use_raw_cpus' in settings['cluster'] and settings['cluster']['use_raw_cpus'] == "yes":
             return allocated
@@ -151,14 +182,32 @@ def process_jobs(filename: str, settings: dict, projectdb: dict = None) -> pd.Da
         else:
             searchstr = 'billing'
 
+        if 'enforce_max_tres' in settings['cluster'] and settings['cluster']['enforce_max_tres'] == "yes":
+            raw_cpus = int(re.search(r'cpu=(\d+)',tres).group(1))
+            raw_memory = parse_memory(re.search(r'mem=(\d+)',tres).group(1))
+            raw_gpus = 0
+            gpu_res = re.search(r'gres/gpu=(\d+)',tres)
+            if gpu_res:
+                raw_gpus = int(gpu_res.group(1))
+
+            for partinfo in settings['cluster']['tres_factors']:
+                if partition == partinfo['name']:
+                    node_cpus = int(partinfo['cpus'])
+                    memory_factor = int(partinfo['memory'])*1024*1024*1024/node_cpus
+                    if 'gpus' in partinfo:
+                        gpu_factor = int(partinfo['gpus'])/node_cpus
+                        return int(max(raw_cpus, raw_memory/memory_factor, raw_gpus/gpu_factor))
+                    else:
+                        return int(max(raw_cpus, raw_memory/memory_factor))
+
         #parse the AllocTRES billing string
         res = re.search(searchstr+r'=(\d+)',tres)
         if res:
             return int(res.group(1))
         return 0
-    
+
     if settings['cluster']['wlm'] == 'slurm':
-        data['CoreHours'] = data.apply(lambda x: (calculate_core_seconds(x.Start,x.ElapsedRaw) * calculate_cpus(x.AllocCPUS,x.AllocTRES))/(3600*hyperthreading_factor), axis=1).astype(float)
+        data['CoreHours'] = data.apply(lambda x: (calculate_core_seconds(x.Start,x.ElapsedRaw) * calculate_cpus(x.AllocCPUS,x.AllocTRES,x.Partition))/(3600*hyperthreading_factor), axis=1).astype(float)
     else: #pbs
         data['CoreHours'] = data.apply(lambda x: (calculate_core_seconds(x.Start,x.ElapsedRaw) * calculate_cpus(x.AllocCPUS))/(3600*hyperthreading_factor), axis=1).astype(float)
 
@@ -167,7 +216,7 @@ def process_jobs(filename: str, settings: dict, projectdb: dict = None) -> pd.Da
         print(" File contains {} entries with invalid core hour numbers".format(len(invalid_ch.index)))
 
         for _,entry in invalid_ch.iterrows():
-            logfile.write("{}\tInvalid CoreHours\n".format(entry['JobID']))
+            logfile.write("{}\tNon-Contributing or Invalid CoreHours\n".format(entry['JobID']))
 
     #Determine the waiting time
     def calculate_waiting_time(start,eligible):
@@ -187,9 +236,9 @@ def process_jobs(filename: str, settings: dict, projectdb: dict = None) -> pd.Da
         print(" File contains {} entries with invalid waiting seconds".format(len(invalid_wait.index)))
 
         for _,entry in invalid_wait.iterrows():
-            logfile.write("{}\tInvalid WaitingSeconds\n".format(entry['JobID']))
+            logfile.write("{}\tNon-Contributing or Invalid WaitingSeconds\n".format(entry['JobID']))
 
-    
+
     def get_project_values(row):
         if (projectdb is not None) and (row['Account'] in projectdb):
             project = projectdb[row['Account']]
@@ -211,13 +260,13 @@ def process_jobs(filename: str, settings: dict, projectdb: dict = None) -> pd.Da
 
             if not period is None:
                 return [
-                    period['class'] if period['class'] else '', 
-                    format_dfg(period['dfg']) if period['dfg'] else '',
-                    period['subject'] if period['subject'] else 'other', 
-                    float(period['usergroups']['local']) if period['usergroups'] else np.NaN, 
-                    float(period['usergroups']['nrw']) if period['usergroups'] else np.NaN, 
-                    float(period['usergroups']['state']) if period['usergroups'] else np.NaN, 
-                    float(period['usergroups']['other']) if period['usergroups'] else np.NaN
+                    period['class'] if 'class' in period else '',
+                    format_dfg(period['dfg']) if 'dfg' in period else '',
+                    period['subject'] if 'subject' in period else 'other',
+                    float(period['usergroups']['local']) if 'usergroups' in period and 'local' in period['usergroups'] else np.nan,
+                    float(period['usergroups']['nrw']) if 'usergroups' in period and 'nrw' in period['usergroups'] else np.nan,
+                    float(period['usergroups']['state']) if 'usergroups' in period and 'state' in period['usergroups'] else np.nan,
+                    float(period['usergroups']['other']) if 'usergroups' in period and 'other' in period['usergroups'] else np.nan
                 ]
 
         return ['', '', '', '', '', '', '']
@@ -225,17 +274,10 @@ def process_jobs(filename: str, settings: dict, projectdb: dict = None) -> pd.Da
     data[['Class','DFG','Subject','UserGroupLocal','UserGroupNRW','UserGroupState','UserGroupOther']] = pd.DataFrame(data.apply(get_project_values,axis=1).tolist(),index=data.index)
 
     #Determine the subject category
+    #TODO: Deprecate the account_as_subject setting
     if "account_as_subject" in settings['cluster'] and settings['cluster']['account_as_subject'] == "yes":
         data['Subject'] = data['Account']
 
-    #Determine the Queue (CPU/GPU)
-    data['Queue'] = "CPU"
-    if "gpu_filter" in settings['cluster']:
-        gpu_filter = np.array([False for _ in data.index])
-        for filter in settings['cluster']['gpu_filter']:
-            gpu_filter = gpu_filter | (data[filter['type']] == filter['name'])
-        data['Queue'] = data['Queue'].mask(gpu_filter, other="GPU")
-    
     #Adjust CoreHours for GPU queue
     def gpuhours(row) -> float:
         if row['Queue'].upper() == "CPU":
@@ -244,12 +286,12 @@ def process_jobs(filename: str, settings: dict, projectdb: dict = None) -> pd.Da
         for filter in settings['cluster']['gpu_filter']:
             if row[filter['type']] == filter['name']:
                 return row['CoreHours'] / filter['corefactor']
-        
+
         return row['CoreHours']
 
     if "gpu_filter" in settings['cluster']:
         data['CoreHours'] = data.apply(lambda x: gpuhours(x), axis=1)
-    
+
     #Apply any filters
     #This has to be last because it may filter based on previously determined values
     if 'exclude' in settings['cluster'] or 'include' in settings['cluster']:
@@ -323,7 +365,7 @@ def process_events(filename: str, settings: dict) -> pd.DataFrame:
             return (end-start).total_seconds() if nodename in settings['cluster']['event_nodelist_gpu'] else 0
 
         return (end-start).total_seconds()
-    
+
     def calculate_cpus(tres,gpu):
         if not isinstance(tres,str):
             return 0
@@ -343,7 +385,7 @@ def process_events(filename: str, settings: dict) -> pd.DataFrame:
         if res:
             return int(res.group(1))
         return 0
-    
+
     data['CPUCoreHours'] = data.apply(lambda x: (calculate_core_seconds(x.TimeStart,x.TimeEnd,x.NodeName,False) * calculate_cpus(x.TRES,False))/(3600*hyperthreading_factor), axis=1).astype(float)
     data['GPUCoreHours'] = data.apply(lambda x: (calculate_core_seconds(x.TimeStart,x.TimeEnd,x.NodeName,True) * calculate_cpus(x.TRES,True))/(3600*hyperthreading_factor), axis=1).astype(float)
 
@@ -365,7 +407,7 @@ def process_projects(projectdb: dict, settings: dict, start_date: dt.datetime, e
 
             if not "approved_corehours_gpu" in period:
                 period['approved_corehours_gpu'] = 0
-            
+
             if not "approved_corehours_cpu" in period:
                 period['approved_corehours_cpu'] = 0
 
@@ -392,16 +434,19 @@ def process_projects(projectdb: dict, settings: dict, start_date: dt.datetime, e
             curday = max(p_start, start_date)
             while curday <= min(p_end, end_date):
                 data.append({
-                    "Date":curday, 
-                    "Class":period['class'], 
-                    "DFG":format_dfg(period['dfg']), 
+                    "Date":curday,
+                    "Class":period['class'],
+                    "DFG":format_dfg(period['dfg']),
                     "ApprovedCoreHoursCPU": daily_coreh_cpu,
                     "ApprovedCoreHoursGPU": daily_coreh_gpu,
                     "ApprovedGPUHours": daily_gpuh
                     })
                 curday += dt.timedelta(days=1)
-    
+
     df = pd.DataFrame(data)
+
+    if df.empty:
+        return df
 
     if 'exclude' in settings['cluster'] or 'include' in settings['cluster']:
         exclude_filter = np.array([True for _ in df.index])
@@ -427,21 +472,49 @@ def process_projects(projectdb: dict, settings: dict, start_date: dt.datetime, e
 ###############################
 def expand_nodelist(nodelist: str) -> list:
     final_list = []
-    for subnodes in nodelist.split(','):
-        if not '[' in subnodes:
-            final_list.append(subnodes)
-            continue
-        
-        match = re.search(r"^(.*)\[(.*)-(.*)\]",subnodes)
-        prefix = match.group(1)
-        width = len(match.group(2))
-        first = int(match.group(2))
-        last = int(match.group(3))
 
-        expand = [prefix + str(x).rjust(width,'0') for x in list(range(first,last+1))]
-        final_list.extend(expand)
+    if VERBOSE:
+        print("Parsing node list: {}".format(nodelist))
 
-    return final_list
+    nodelist = nodelist.replace(" ","")
+
+    #find all macro groups (separated by comma)
+    groups = re.findall(r"(\w+\[[\w,-]+\])(,|$)|(\w+)(,|$)", nodelist)
+
+    for g in groups:
+        #if there is a result in 3rd place, it's a straight nodename without further parsing needs
+        if g[2] != '':
+            final_list.append(g[2])
+
+        if g[0] != '':
+            #the first group is one with [] in their string
+            match = re.search(r"^(.*)\[(.*)\]",g[0])
+            prefix = match.group(1) #commonality of nodename
+            numbers = match.group(2) #list of nodenumbers
+
+            #we need to extract the individual number ranges
+            ranges = numbers.split(',')
+            intranges = []
+            width = 0
+            for r in ranges:
+                if not '-' in r:
+                    width = len(r)
+                    intranges.append(int(r))
+                else:
+                    match = re.search(r"^(.*)-(.*)$", r)
+                    width = len(match.group(1))
+                    first = int(match.group(1))
+                    last = int(match.group(2))
+                    intranges.extend(list(range(first,last+1)))
+
+            expand = [prefix + str(x).rjust(width,'0') for x in intranges]
+            final_list.extend(expand)
+
+    if VERBOSE:
+        print("Parsed node list: {}".format(final_list))
+
+    return sorted(final_list)
+
 
 def parse_settings(filename: str, clustername: str) -> dict:
     settings = {}
@@ -453,7 +526,7 @@ def parse_settings(filename: str, clustername: str) -> dict:
         if not section in dump:
             print(" *** Error: Missing {} section in settings file!".format(section), file=sys.stderr)
             exit(1)
-    
+
     #checking the general section
     settings['general'] = dump['general']
     for section in ['shortname', 'fullname', 'clusters']:
@@ -502,7 +575,7 @@ def parse_settings(filename: str, clustername: str) -> dict:
             settings['cluster'] = cl
             found_cluster = True
             break
-    
+
     if not found_cluster:
         print(" *** Error: Could not find cluster {} in the data_collection.cluster_specific options!", file=sys.stderr)
         exit(1)
@@ -559,8 +632,11 @@ def zip_files(filenames: list, settings: dict, start_date: dt.datetime, end_date
     return output
 
 def upload_data(filename: str) -> None:
-    #os.system('curl -u "IA4amWkHsWeQnRK:" -T "{}" "https://uni-paderborn.sciebo.de/public.php/webdav/{}"'.format(filename, os.path.basename(filename)))
-    print("WARNING: Upload currently disabled")
+    base_url = "https://rwth-aachen.sciebo.de"
+    share_code = "tRskz26mstZL4eA"
+    password = "B8XjGbrD4y"
+    os.system('curl -u "{}:{}" -T "{}" "{}/public.php/webdav/{}"'.format(share_code, password, filename, base_url, os.path.basename(filename)))
+    print(" -*- Uploaded {} to {}/s/{}".format(zipfile, base_url, share_code))
 
 def print_progress(current: int, maximum: int, filename: str) -> None:
     hashcount = int(current*30/maximum)
@@ -633,7 +709,7 @@ if __name__ == '__main__':
     else: #pbs
         job_files = [f for f in job_files if dt.datetime.strptime(os.path.basename(f),"jobs_%Y-%m.raw") >= start_date and dt.datetime.strptime(os.path.basename(f),"jobs_%Y-%m.raw") <= end_date]
         event_files = []
-    
+
     print(" -*- Found {} job files and {} event files between {} and {} in {}. ".format(
         len(job_files),
         len(event_files),
@@ -741,16 +817,20 @@ if __name__ == '__main__':
         {"data":project_data, "name":"project"}
     ]:
         if data['data'].empty:
-            print(" *** Warning: No {} data could be found.".format(data['name']), file=sys.stderr)
+            if data['name'] == 'project':
+                print(" *** Warning: No project approval data could be found. You may disable this by providing --noprojects", file=sys.stderr)
+            else:
+                print(" *** Warning: No {} data could be found. You may disable processing by providing --no{}s".format(data['name'], data['name']), file=sys.stderr)
         else:
             output = "{}_{}_{}_{}_{}.feather".format(settings['general']['shortname'], settings['cluster']['shortname'], data['name'], data['data']['Date'].min().strftime("%Y-%m-%d"), data['data']['Date'].max().strftime("%Y-%m-%d"))
-            outputs.append(output)
-            data['data'].to_feather(os.path.join(settings['directory'],output))
-            print(" -*- Wrote {} data to {}".format(data['name'], os.path.join(settings['directory'],output)))
-    
+            cluster_output = os.path.join(settings['cluster']['shortname'], output)
+            output_path = os.path.join(settings['directory'], cluster_output)
+            outputs.append(cluster_output)
+            data['data'].to_feather(output_path)
+            print(" -*- Wrote {} data to {}".format(data['name'], output_path))
+
     #zip and upload the data
     zipfile = zip_files(outputs, settings, start_date, end_date)
     print(" -*- Zipped all collected data in {}".format(zipfile))
     if 'upload' in settings and settings['upload'] == 'yes':
         upload_data(zipfile)
-        #print(" -*- Uploaded {} to https://uni-paderborn.sciebo.de/s/IA4amWkHsWeQnRK".format(zipfile))
